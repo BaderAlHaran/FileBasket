@@ -420,6 +420,110 @@ namespace FileBasket
         }
     }
 
+    // ------------------------------------------------------------------ multi-folder picker
+
+    // The Explorer-style folder dialog (Windows Vista and later) lets you Ctrl/Shift-click several folders.
+    // WinForms' FolderBrowserDialog only allows one, so the Windows dialog is used directly.
+    static class FolderPicker
+    {
+        const uint FOS_PICKFOLDERS = 0x20, FOS_FORCEFILESYSTEM = 0x40, FOS_ALLOWMULTISELECT = 0x200, FOS_PATHMUSTEXIST = 0x800;
+        const uint SIGDN_FILESYSPATH = 0x80058000;
+
+        // Returns the chosen folders (empty if cancelled), or null if the dialog is unavailable.
+        public static List<string> PickFolders(IWin32Window owner, string title)
+        {
+            IFileOpenDialog dialog;
+            try { dialog = (IFileOpenDialog)new FileOpenDialogCom(); }
+            catch { return null; }
+
+            var folders = new List<string>();
+            try
+            {
+                uint options;
+                dialog.GetOptions(out options);
+                dialog.SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_ALLOWMULTISELECT | FOS_PATHMUSTEXIST);
+                dialog.SetTitle(title);
+                dialog.SetOkButtonLabel("Add");
+                if (dialog.Show(owner == null ? IntPtr.Zero : owner.Handle) != 0) return folders; // cancelled
+
+                IShellItemArray items;
+                dialog.GetResults(out items);
+                uint count;
+                items.GetCount(out count);
+                for (uint i = 0; i < count; i++)
+                {
+                    IShellItem item;
+                    items.GetItemAt(i, out item);
+                    IntPtr text;
+                    item.GetDisplayName(SIGDN_FILESYSPATH, out text);
+                    try { folders.Add(Marshal.PtrToStringUni(text)); }
+                    finally { Marshal.FreeCoTaskMem(text); }
+                }
+            }
+            finally
+            {
+                Marshal.ReleaseComObject(dialog);
+            }
+            return folders;
+        }
+
+        [ComImport, Guid("DC1C5A9C-E88A-4dde-A5A1-60F82A20AEF7")]
+        class FileOpenDialogCom { }
+
+        [ComImport, Guid("d57c7288-d4ad-4768-be02-9d969532d960"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        interface IFileOpenDialog
+        {
+            [PreserveSig] int Show(IntPtr hwndOwner);
+            void SetFileTypes(uint cFileTypes, IntPtr rgFilterSpec);
+            void SetFileTypeIndex(uint iFileType);
+            void GetFileTypeIndex(out uint piFileType);
+            void Advise(IntPtr pfde, out uint pdwCookie);
+            void Unadvise(uint dwCookie);
+            void SetOptions(uint fos);
+            void GetOptions(out uint pfos);
+            void SetDefaultFolder(IShellItem psi);
+            void SetFolder(IShellItem psi);
+            void GetFolder(out IShellItem ppsi);
+            void GetCurrentSelection(out IShellItem ppsi);
+            void SetFileName([MarshalAs(UnmanagedType.LPWStr)] string pszName);
+            void GetFileName(out IntPtr pszName);
+            void SetTitle([MarshalAs(UnmanagedType.LPWStr)] string pszTitle);
+            void SetOkButtonLabel([MarshalAs(UnmanagedType.LPWStr)] string pszText);
+            void SetFileNameLabel([MarshalAs(UnmanagedType.LPWStr)] string pszLabel);
+            void GetResult(out IShellItem ppsi);
+            void AddPlace(IShellItem psi, int fdap);
+            void SetDefaultExtension([MarshalAs(UnmanagedType.LPWStr)] string pszDefaultExtension);
+            void Close(int hr);
+            void SetClientGuid(ref Guid guid);
+            void ClearClientData();
+            void SetFilter(IntPtr pFilter);
+            void GetResults(out IShellItemArray ppenum);
+            void GetSelectedItems(out IShellItemArray ppsai);
+        }
+
+        [ComImport, Guid("43826D1E-E718-42EE-BC55-A1E261C37BFE"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        interface IShellItem
+        {
+            void BindToHandler(IntPtr pbc, ref Guid bhid, ref Guid riid, out IntPtr ppv);
+            void GetParent(out IShellItem ppsi);
+            void GetDisplayName(uint sigdnName, out IntPtr ppszName);
+            void GetAttributes(uint sfgaoMask, out uint psfgaoAttribs);
+            void Compare(IShellItem psi, uint hint, out int piOrder);
+        }
+
+        [ComImport, Guid("b63ea76d-1f85-456f-a19c-48159efa858b"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        interface IShellItemArray
+        {
+            void BindToHandler(IntPtr pbc, ref Guid bhid, ref Guid riid, out IntPtr ppvOut);
+            void GetPropertyStore(int flags, ref Guid riid, out IntPtr ppv);
+            void GetPropertyDescriptionList(IntPtr keyType, ref Guid riid, out IntPtr ppv);
+            void GetAttributes(int dwAttribFlags, uint sfgaoMask, out uint psfgaoAttribs);
+            void GetCount(out uint pdwNumItems);
+            void GetItemAt(uint dwIndex, out IShellItem ppsi);
+            void EnumItems(out IntPtr ppenumShellItems);
+        }
+    }
+
     // ------------------------------------------------------------------ window
 
     class WorkArgs
@@ -525,7 +629,8 @@ namespace FileBasket
             basket.Resize += (s, e) => { basket.Columns[0].Width = Math.Max(S(200), basket.ClientSize.Width - basket.Columns[1].Width - 4); };
 
             btnAddFiles = Btn("Add files...", (s, e) => AddFilesDialog());
-            btnAddFolder = Btn("Add folder...", (s, e) => AddFolderDialog());
+            btnAddFolder = Btn("Add folders...", (s, e) => AddFolderDialog());
+            tips.SetToolTip(btnAddFolder, "Hold Ctrl (or Shift) to pick several folders at once.");
             btnRemove = Btn("Remove", (s, e) => RemoveSelected());
             btnClear = Btn("Clear all", (s, e) => { basket.Items.Clear(); UpdateBasketTitle(); });
             var buttons = new TableLayoutPanel
@@ -613,7 +718,8 @@ namespace FileBasket
             };
             lstDest.KeyDown += (s, e) => { if (e.KeyCode == Keys.Delete) RemoveSelectedDestinations(); };
             tips.SetToolTip(lstDest, "Every file is copied into each of these folders. Drag folders here or use Add folder.");
-            btnAddDest = Btn("Add folder...", (s, e) => AddDestinationDialog());
+            btnAddDest = Btn("Add folders...", (s, e) => AddDestinationDialog());
+            tips.SetToolTip(btnAddDest, "Hold Ctrl (or Shift) to pick several folders at once.");
             btnRemoveDest = Btn("Remove", (s, e) => RemoveSelectedDestinations());
             var destButtons = new FlowLayoutPanel
             {
@@ -779,12 +885,16 @@ namespace FileBasket
 
         void AddFolderDialog()
         {
+            List<string> picked = FolderPicker.PickFolders(this, "Add folders to copy (hold Ctrl to pick several)");
+            if (picked != null) { AddItems(picked); return; }
             using (var d = new FolderBrowserDialog { Description = "Add a folder to copy", ShowNewFolderButton = false })
                 if (d.ShowDialog(this) == DialogResult.OK) AddItems(new[] { d.SelectedPath });
         }
 
         void AddDestinationDialog()
         {
+            List<string> picked = FolderPicker.PickFolders(this, "Add destination folders (hold Ctrl to pick several)");
+            if (picked != null) { AddDestinations(picked); return; }
             using (var d = new FolderBrowserDialog { Description = "Add a folder the files should be copied to", ShowNewFolderButton = true })
                 if (d.ShowDialog(this) == DialogResult.OK) AddDestinations(new[] { d.SelectedPath });
         }

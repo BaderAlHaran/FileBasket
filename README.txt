@@ -7,6 +7,8 @@ no internet access, no updates, no telemetry.
 
 HOW TO USE
  1. Add files/folders (buttons, or drag them from Explorer into the list).
+    In "Add folders..." hold Ctrl (or Shift) and click to pick several folders
+    at once - this works for both the source list and the destination list.
  2. Optional filters: file name patterns (*.docx;*.pdf), excluded folders,
     size range, modified date range.
  3. Add one or more destination folders - every file is copied into each one.
