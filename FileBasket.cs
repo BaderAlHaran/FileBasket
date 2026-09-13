@@ -26,7 +26,7 @@ namespace FileBasket
     public class Job
     {
         public List<string> Items = new List<string>();
-        public string Destination = "";
+        public List<string> Destinations = new List<string>();
         public bool Move = false;
         public ConflictMode Conflict = ConflictMode.Skip;
         public bool KeepStructure = true;
@@ -51,7 +51,7 @@ namespace FileBasket
             var sb = new StringBuilder();
             sb.AppendLine("# FileBasket job file (plain text, safe to edit)");
             foreach (string item in Items) sb.AppendLine("item=" + item);
-            sb.AppendLine("destination=" + Destination);
+            foreach (string dest in Destinations) sb.AppendLine("destination=" + dest);
             sb.AppendLine("mode=" + (Move ? "move" : "copy"));
             sb.AppendLine("conflict=" + ConflictNames[(int)Conflict]);
             sb.AppendLine("keepstructure=" + Bool(KeepStructure));
@@ -83,7 +83,7 @@ namespace FileBasket
                 switch (key)
                 {
                     case "item": if (val.Length > 0) job.Items.Add(val); break;
-                    case "destination": job.Destination = val; break;
+                    case "destination": if (val.Length > 0) job.Destinations.Add(val); break;
                     case "mode": job.Move = val.Equals("move", StringComparison.OrdinalIgnoreCase); break;
                     case "conflict":
                         int idx = Array.IndexOf(ConflictNames, val.ToLowerInvariant());
@@ -121,7 +121,7 @@ namespace FileBasket
     public class PlanEntry
     {
         public string Source;
-        public string Target;
+        public string RelativeTarget; // path inside each destination folder
         public long Size;
     }
 
@@ -136,9 +136,9 @@ namespace FileBasket
     {
         public static List<PlanEntry> BuildPlan(Job job, Action<string> log, Func<bool> cancelled)
         {
-            if (string.IsNullOrWhiteSpace(job.Destination)) throw new InvalidOperationException("Choose a destination folder.");
-            string dest = Path.GetFullPath(job.Destination);
-            string destPrefix = WithSlash(dest);
+            if (job.Destinations.Count == 0) throw new InvalidOperationException("Add at least one destination folder.");
+            var destPrefixes = new List<string>();
+            foreach (string d in job.Destinations) destPrefixes.Add(WithSlash(Path.GetFullPath(d)));
             Regex[] include = ParsePatterns(job.Include, true);
             Regex[] exclude = ParsePatterns(job.Exclude, true);
             Regex[] excludeFolders = ParsePatterns(job.ExcludeFolders, false);
@@ -155,12 +155,12 @@ namespace FileBasket
                 {
                     var fi = new FileInfo(full);
                     if (Passes(fi, job, include, exclude))
-                        plan.Add(new PlanEntry { Source = fi.FullName, Target = Path.Combine(dest, fi.Name), Size = fi.Length });
+                        plan.Add(new PlanEntry { Source = fi.FullName, RelativeTarget = fi.Name, Size = fi.Length });
                 }
                 else if (Directory.Exists(full))
                 {
-                    string target = job.KeepStructure ? Path.Combine(dest, FolderLabel(full)) : dest;
-                    Walk(new DirectoryInfo(full), target, job, include, exclude, excludeFolders, destPrefix, plan, log, cancelled);
+                    string relative = job.KeepStructure ? FolderLabel(full) : "";
+                    Walk(new DirectoryInfo(full), relative, job, include, exclude, excludeFolders, destPrefixes, plan, log, cancelled);
                 }
                 else
                 {
@@ -170,14 +170,18 @@ namespace FileBasket
             return plan;
         }
 
-        static void Walk(DirectoryInfo dir, string targetDir, Job job, Regex[] include, Regex[] exclude, Regex[] excludeFolders,
-                         string destPrefix, List<PlanEntry> plan, Action<string> log, Func<bool> cancelled)
+        static void Walk(DirectoryInfo dir, string relativeDir, Job job, Regex[] include, Regex[] exclude, Regex[] excludeFolders,
+                         List<string> destPrefixes, List<PlanEntry> plan, Action<string> log, Func<bool> cancelled)
         {
             if (cancelled()) return;
-            if (WithSlash(dir.FullName).StartsWith(destPrefix, StringComparison.OrdinalIgnoreCase))
+            string dirPrefix = WithSlash(dir.FullName);
+            foreach (string destPrefix in destPrefixes)
             {
-                log("Skipped the destination folder so it is not copied into itself: " + dir.FullName);
-                return;
+                if (dirPrefix.StartsWith(destPrefix, StringComparison.OrdinalIgnoreCase))
+                {
+                    log("Skipped a destination folder so it is not copied into itself: " + dir.FullName);
+                    return;
+                }
             }
 
             FileInfo[] files;
@@ -187,7 +191,7 @@ namespace FileBasket
             foreach (FileInfo fi in files)
             {
                 if (Passes(fi, job, include, exclude))
-                    plan.Add(new PlanEntry { Source = fi.FullName, Target = Path.Combine(targetDir, fi.Name), Size = fi.Length });
+                    plan.Add(new PlanEntry { Source = fi.FullName, RelativeTarget = Path.Combine(relativeDir, fi.Name), Size = fi.Length });
             }
 
             if (!job.IncludeSubfolders) return;
@@ -201,8 +205,8 @@ namespace FileBasket
                 if ((sub.Attributes & FileAttributes.ReparsePoint) != 0) continue; // avoid junction loops
                 if (job.SkipHidden && (sub.Attributes & (FileAttributes.Hidden | FileAttributes.System)) != 0) continue;
                 if (AnyMatch(excludeFolders, sub.Name)) continue;
-                string subTarget = job.KeepStructure ? Path.Combine(targetDir, sub.Name) : targetDir;
-                Walk(sub, subTarget, job, include, exclude, excludeFolders, destPrefix, plan, log, cancelled);
+                string subRelative = job.KeepStructure ? Path.Combine(relativeDir, sub.Name) : relativeDir;
+                Walk(sub, subRelative, job, include, exclude, excludeFolders, destPrefixes, plan, log, cancelled);
             }
         }
 
@@ -219,15 +223,20 @@ namespace FileBasket
             return true;
         }
 
-        public static string Describe(PlanEntry e, Job job)
+        public static string TargetPath(string destination, PlanEntry e)
         {
-            if (string.Equals(e.Source, e.Target, StringComparison.OrdinalIgnoreCase)) return "Same file - skip";
-            if (!File.Exists(e.Target)) return job.Move ? "Move" : "Copy";
+            return Path.Combine(Path.GetFullPath(destination), e.RelativeTarget);
+        }
+
+        public static string Describe(PlanEntry e, string target, Job job)
+        {
+            if (string.Equals(e.Source, target, StringComparison.OrdinalIgnoreCase)) return "Same file - skip";
+            if (!File.Exists(target)) return job.Move ? "Move" : "Copy";
             switch (job.Conflict)
             {
                 case ConflictMode.Overwrite: return "Exists - replace";
                 case ConflictMode.OverwriteIfNewer:
-                    return File.GetLastWriteTimeUtc(e.Source) > File.GetLastWriteTimeUtc(e.Target)
+                    return File.GetLastWriteTimeUtc(e.Source) > File.GetLastWriteTimeUtc(target)
                         ? "Exists - replace (newer)" : "Exists - skip (not newer)";
                 case ConflictMode.KeepBoth: return "Exists - keep both";
                 default: return "Exists - skip";
@@ -237,31 +246,65 @@ namespace FileBasket
         public static RunResult Run(Job job, List<PlanEntry> plan, Action<int, string> progress, Action<string> log, Func<bool> cancelled)
         {
             var result = new RunResult();
+            // With one destination a move happens directly; with several, each destination gets a copy
+            // and the original is deleted only once every copy succeeded.
+            bool directMove = job.Move && job.Destinations.Count == 1;
             for (int i = 0; i < plan.Count; i++)
             {
                 if (cancelled()) { result.Cancelled = true; log("Cancelled by user."); break; }
                 PlanEntry e = plan[i];
                 progress(i, e.Source);
-                try
+                if (!File.Exists(e.Source))
                 {
-                    if (ProcessOne(job, e, log)) { result.Done++; result.Bytes += e.Size; }
-                    else result.Skipped++;
+                    log("Source disappeared (skipped): " + e.Source);
+                    result.Skipped += job.Destinations.Count;
+                    continue;
                 }
-                catch (Exception ex)
+
+                bool writtenEverywhere = true;
+                foreach (string dest in job.Destinations)
                 {
-                    result.Failed++;
-                    log("FAILED  " + e.Source + "  ->  " + ex.Message);
+                    string target = TargetPath(dest, e);
+                    try
+                    {
+                        if (CopyOne(job, e.Source, target, directMove, log)) { result.Done++; result.Bytes += e.Size; }
+                        else { result.Skipped++; writtenEverywhere = false; }
+                    }
+                    catch (Exception ex)
+                    {
+                        result.Failed++;
+                        writtenEverywhere = false;
+                        log("FAILED  " + e.Source + "  ->  " + target + "  (" + ex.Message + ")");
+                    }
+                }
+
+                if (job.Move && !directMove)
+                {
+                    if (!writtenEverywhere)
+                    {
+                        log("Original kept (not written to every destination): " + e.Source);
+                        continue;
+                    }
+                    try
+                    {
+                        File.SetAttributes(e.Source, FileAttributes.Normal);
+                        File.Delete(e.Source);
+                        log("Removed original " + e.Source);
+                    }
+                    catch (Exception ex)
+                    {
+                        result.Failed++;
+                        log("FAILED to remove original " + e.Source + "  (" + ex.Message + ")");
+                    }
                 }
             }
             progress(plan.Count, "");
             return result;
         }
 
-        static bool ProcessOne(Job job, PlanEntry e, Action<string> log)
+        static bool CopyOne(Job job, string source, string target, bool moveFile, Action<string> log)
         {
-            if (!File.Exists(e.Source)) { log("Source disappeared (skipped): " + e.Source); return false; }
-            string target = e.Target;
-            if (string.Equals(e.Source, target, StringComparison.OrdinalIgnoreCase)) { log("Same file (skipped): " + e.Source); return false; }
+            if (string.Equals(source, target, StringComparison.OrdinalIgnoreCase)) { log("Same file (skipped): " + source); return false; }
 
             bool exists = File.Exists(target);
             if (exists)
@@ -272,7 +315,7 @@ namespace FileBasket
                         log("Exists (skipped): " + target);
                         return false;
                     case ConflictMode.OverwriteIfNewer:
-                        if (File.GetLastWriteTimeUtc(e.Source) <= File.GetLastWriteTimeUtc(target))
+                        if (File.GetLastWriteTimeUtc(source) <= File.GetLastWriteTimeUtc(target))
                         {
                             log("Not newer (skipped): " + target);
                             return false;
@@ -288,23 +331,23 @@ namespace FileBasket
             Directory.CreateDirectory(Path.GetDirectoryName(target));
             if (exists) File.SetAttributes(target, FileAttributes.Normal); // allow replacing read-only/hidden files
 
-            bool sameDrive = string.Equals(Path.GetPathRoot(e.Source), Path.GetPathRoot(target), StringComparison.OrdinalIgnoreCase);
-            if (job.Move && !job.Verify && !exists && sameDrive)
+            bool sameDrive = string.Equals(Path.GetPathRoot(source), Path.GetPathRoot(target), StringComparison.OrdinalIgnoreCase);
+            if (moveFile && !job.Verify && !exists && sameDrive)
             {
-                File.Move(e.Source, target); // instant rename on the same drive
-                log("Moved   " + e.Source + "  ->  " + target);
+                File.Move(source, target); // instant rename on the same drive
+                log("Moved   " + source + "  ->  " + target);
                 return true;
             }
 
-            File.Copy(e.Source, target, true);
-            if (job.Verify && !SameContent(e.Source, target))
+            File.Copy(source, target, true);
+            if (job.Verify && !SameContent(source, target))
                 throw new IOException("verification failed: the copy does not match the original");
-            if (job.Move)
+            if (moveFile)
             {
-                File.SetAttributes(e.Source, FileAttributes.Normal);
-                File.Delete(e.Source); // only after a successful copy
+                File.SetAttributes(source, FileAttributes.Normal);
+                File.Delete(source); // only after a successful copy
             }
-            log((job.Move ? "Moved   " : "Copied  ") + e.Source + "  ->  " + target);
+            log((moveFile ? "Moved   " : "Copied  ") + source + "  ->  " + target);
             return true;
         }
 
@@ -392,12 +435,13 @@ namespace FileBasket
         readonly float scale;
         GroupBox grpBasket;
         ListView basket, preview;
-        TextBox txtInclude, txtExclude, txtExcludeFolders, txtDest, txtLog;
+        TextBox txtInclude, txtExclude, txtExcludeFolders, txtLog;
+        ListBox lstDest;
         NumericUpDown numMin, numMax;
         CheckBox chkAfter, chkBefore, chkSubfolders, chkSkipHidden, chkStructure, chkVerify;
         DateTimePicker dtAfter, dtBefore;
         ComboBox cboMode, cboConflict;
-        Button btnAddFiles, btnAddFolder, btnRemove, btnClear, btnBrowse, btnLoad, btnSave, btnPreview, btnStart, btnCancel;
+        Button btnAddFiles, btnAddFolder, btnRemove, btnClear, btnAddDest, btnRemoveDest, btnLoad, btnSave, btnPreview, btnStart, btnCancel;
         ProgressBar progress;
         ToolStripStatusLabel lblStatus;
         TabControl tabs;
@@ -422,11 +466,11 @@ namespace FileBasket
 
             var root = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 5, Padding = new Padding(S(6)) };
             root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            root.RowStyles.Add(new RowStyle(SizeType.Percent, 40));
+            root.RowStyles.Add(new RowStyle(SizeType.Percent, 50));
             root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            root.RowStyles.Add(new RowStyle(SizeType.Percent, 60));
+            root.RowStyles.Add(new RowStyle(SizeType.Percent, 50));
             root.Controls.Add(BuildBasket(), 0, 0);
             root.Controls.Add(BuildFilters(), 0, 1);
             root.Controls.Add(BuildOptions(), 0, 2);
@@ -434,7 +478,7 @@ namespace FileBasket
             root.Controls.Add(BuildTabs(), 0, 4);
 
             var strip = new StatusStrip();
-            lblStatus = new ToolStripStatusLabel("Ready. Add files or folders, choose a destination, then click Preview or Start.")
+            lblStatus = new ToolStripStatusLabel("Ready. Add files or folders, add one or more destination folders, then click Preview or Start.")
             {
                 Spring = true,
                 TextAlign = ContentAlignment.MiddleLeft
@@ -484,12 +528,15 @@ namespace FileBasket
             btnAddFolder = Btn("Add folder...", (s, e) => AddFolderDialog());
             btnRemove = Btn("Remove", (s, e) => RemoveSelected());
             btnClear = Btn("Clear all", (s, e) => { basket.Items.Clear(); UpdateBasketTitle(); });
-            var buttons = new FlowLayoutPanel
+            var buttons = new TableLayoutPanel
             {
-                FlowDirection = FlowDirection.TopDown, WrapContents = false, Dock = DockStyle.Fill,
+                ColumnCount = 2, RowCount = 2, Dock = DockStyle.Top,
                 AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink
             };
-            buttons.Controls.AddRange(new Control[] { btnAddFiles, btnAddFolder, btnRemove, btnClear });
+            buttons.Controls.Add(btnAddFiles, 0, 0);
+            buttons.Controls.Add(btnAddFolder, 1, 0);
+            buttons.Controls.Add(btnRemove, 0, 1);
+            buttons.Controls.Add(btnClear, 1, 1);
 
             layout.Controls.Add(basket, 0, 0);
             layout.Controls.Add(buttons, 1, 0);
@@ -550,17 +597,42 @@ namespace FileBasket
             t.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             t.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
 
-            txtDest = Txt("");
-            btnBrowse = Btn("Browse...", (s, e) => BrowseDestination());
+            lstDest = new ListBox
+            {
+                Anchor = AnchorStyles.Left | AnchorStyles.Right, Height = S(78), IntegralHeight = false,
+                HorizontalScrollbar = true, SelectionMode = SelectionMode.MultiExtended, AllowDrop = true
+            };
+            lstDest.DragEnter += (s, e) => { e.Effect = e.Data.GetDataPresent(DataFormats.FileDrop) ? DragDropEffects.Copy : DragDropEffects.None; };
+            lstDest.DragDrop += (s, e) =>
+            {
+                var paths = e.Data.GetData(DataFormats.FileDrop) as string[];
+                if (paths == null) return;
+                var folders = new List<string>();
+                foreach (string p in paths) if (Directory.Exists(p)) folders.Add(p);
+                AddDestinations(folders);
+            };
+            lstDest.KeyDown += (s, e) => { if (e.KeyCode == Keys.Delete) RemoveSelectedDestinations(); };
+            tips.SetToolTip(lstDest, "Every file is copied into each of these folders. Drag folders here or use Add folder.");
+            btnAddDest = Btn("Add folder...", (s, e) => AddDestinationDialog());
+            btnRemoveDest = Btn("Remove", (s, e) => RemoveSelectedDestinations());
+            var destButtons = new FlowLayoutPanel
+            {
+                FlowDirection = FlowDirection.TopDown, WrapContents = false, AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink, Margin = new Padding(0)
+            };
+            destButtons.Controls.AddRange(new Control[] { btnAddDest, btnRemoveDest });
             cboMode = Combo("Copy", "Move (removes originals after copying)");
             cboConflict = Combo("Skip it", "Replace it", "Replace only if mine is newer", "Keep both (rename the new copy)");
             chkStructure = Chk("Keep folder structure", true);
             chkVerify = Chk("Verify every copy (SHA-256, slower)", false);
             tips.SetToolTip(chkStructure, "On: folders are recreated at the destination.\nOff: all files land directly in the destination folder.");
 
-            Add(t, L("Destination:"), 0, 0, 1);
-            Add(t, txtDest, 1, 0, 1);
-            Add(t, btnBrowse, 2, 0, 1);
+            Label destLabel = L("Destination folders:");
+            destLabel.Anchor = AnchorStyles.Left | AnchorStyles.Top;
+            destLabel.Margin = new Padding(3, S(4), 3, 3);
+            Add(t, destLabel, 0, 0, 1);
+            Add(t, lstDest, 1, 0, 1);
+            Add(t, destButtons, 2, 0, 1);
             Add(t, Flow(L("Action:"), cboMode, L("    If a file already exists:"), cboConflict), 0, 1, 3);
             Add(t, Flow(chkStructure, chkVerify), 0, 2, 3);
 
@@ -711,13 +783,29 @@ namespace FileBasket
                 if (d.ShowDialog(this) == DialogResult.OK) AddItems(new[] { d.SelectedPath });
         }
 
-        void BrowseDestination()
+        void AddDestinationDialog()
         {
-            using (var d = new FolderBrowserDialog { Description = "Choose where the files should go", ShowNewFolderButton = true })
+            using (var d = new FolderBrowserDialog { Description = "Add a folder the files should be copied to", ShowNewFolderButton = true })
+                if (d.ShowDialog(this) == DialogResult.OK) AddDestinations(new[] { d.SelectedPath });
+        }
+
+        void AddDestinations(IEnumerable<string> folders)
+        {
+            foreach (string f in folders)
             {
-                if (Directory.Exists(txtDest.Text)) d.SelectedPath = txtDest.Text;
-                if (d.ShowDialog(this) == DialogResult.OK) txtDest.Text = d.SelectedPath;
+                if (string.IsNullOrWhiteSpace(f)) continue;
+                bool duplicate = false;
+                foreach (object existing in lstDest.Items)
+                    if (string.Equals((string)existing, f, StringComparison.OrdinalIgnoreCase)) duplicate = true;
+                if (!duplicate) lstDest.Items.Add(f);
             }
+        }
+
+        void RemoveSelectedDestinations()
+        {
+            var selected = new List<object>();
+            foreach (object o in lstDest.SelectedItems) selected.Add(o);
+            foreach (object o in selected) lstDest.Items.Remove(o);
         }
 
         void AddItems(IEnumerable<string> paths)
@@ -755,7 +843,7 @@ namespace FileBasket
         {
             var j = new Job();
             foreach (ListViewItem it in basket.Items) j.Items.Add(it.Text);
-            j.Destination = txtDest.Text.Trim();
+            foreach (object d in lstDest.Items) j.Destinations.Add((string)d);
             j.Move = cboMode.SelectedIndex == 1;
             j.Conflict = (ConflictMode)cboConflict.SelectedIndex;
             j.KeepStructure = chkStructure.Checked;
@@ -778,7 +866,8 @@ namespace FileBasket
         {
             basket.Items.Clear();
             AddItems(j.Items);
-            txtDest.Text = j.Destination;
+            lstDest.Items.Clear();
+            AddDestinations(j.Destinations);
             cboMode.SelectedIndex = j.Move ? 1 : 0;
             cboConflict.SelectedIndex = (int)j.Conflict;
             chkStructure.Checked = j.KeepStructure;
@@ -850,9 +939,10 @@ namespace FileBasket
             if (worker.IsBusy) return;
             Job job = GetJob();
             if (job.Items.Count == 0) { Warn("Add some files or folders first."); return; }
-            if (job.Destination.Length == 0) { Warn("Choose a destination folder."); return; }
+            if (job.Destinations.Count == 0) { Warn("Add at least one destination folder."); return; }
             if (execute && job.Move &&
-                MessageBox.Show(this, "Move mode deletes each original file after it is copied successfully.\n\nContinue?",
+                MessageBox.Show(this, "Move mode deletes each original file after it is copied successfully" +
+                                (job.Destinations.Count > 1 ? " to every destination folder" : "") + ".\n\nContinue?",
                                 "FileBasket", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes)
                 return;
 
@@ -873,18 +963,23 @@ namespace FileBasket
             if (!args.Execute)
             {
                 var rows = new List<ListViewItem>();
-                for (int i = 0; i < plan.Count && i < PreviewLimit; i++)
+                foreach (PlanEntry p in plan)
                 {
-                    PlanEntry p = plan[i];
-                    rows.Add(new ListViewItem(new[] { Engine.Describe(p, args.Job), p.Source, p.Target, Engine.FormatSize(p.Size) }));
+                    if (rows.Count >= PreviewLimit) break;
+                    foreach (string dest in args.Job.Destinations)
+                    {
+                        string target = Engine.TargetPath(dest, p);
+                        rows.Add(new ListViewItem(new[] { Engine.Describe(p, target, args.Job), p.Source, target, Engine.FormatSize(p.Size) }));
+                    }
                 }
                 long total = 0;
                 foreach (PlanEntry p in plan) total += p.Size;
-                e.Result = new object[] { rows, plan.Count, total };
+                e.Result = new object[] { rows, plan.Count, total, args.Job.Destinations.Count };
                 return;
             }
 
-            Log("=== " + (args.Job.Move ? "Move" : "Copy") + " started: " + plan.Count + " file(s) matched ===");
+            Log("=== " + (args.Job.Move ? "Move" : "Copy") + " started: " + plan.Count + " file(s) to " +
+                args.Job.Destinations.Count + " destination folder(s) ===");
             int lastTick = 0;
             RunResult result = Engine.Run(args.Job, plan, (i, file) =>
             {
@@ -924,11 +1019,13 @@ namespace FileBasket
             if (rows != null)
             {
                 int count = (int)data[1];
+                int destCount = (int)data[3];
                 preview.BeginUpdate();
                 preview.Items.AddRange(rows.ToArray());
                 preview.EndUpdate();
-                lblStatus.Text = "Preview: " + count + " file(s), " + Engine.FormatSize((long)data[2]) + ". Nothing has been copied yet." +
-                                 (count > PreviewLimit ? "  (showing the first " + PreviewLimit + ")" : "");
+                lblStatus.Text = "Preview: " + count + " file(s), " + Engine.FormatSize((long)data[2]) +
+                                 (destCount > 1 ? ", to each of " + destCount + " folders" : "") + ". Nothing has been copied yet." +
+                                 (count * destCount > PreviewLimit ? "  (showing the first " + PreviewLimit + " rows)" : "");
                 return;
             }
 
@@ -943,10 +1040,11 @@ namespace FileBasket
 
         void SetBusy(bool busy)
         {
-            foreach (Control c in new Control[] { btnAddFiles, btnAddFolder, btnRemove, btnClear, btnBrowse, btnLoad, btnSave, btnPreview, btnStart })
+            foreach (Control c in new Control[] { btnAddFiles, btnAddFolder, btnRemove, btnClear, btnAddDest, btnRemoveDest, btnLoad, btnSave, btnPreview, btnStart })
                 c.Enabled = !busy;
             btnCancel.Enabled = busy;
             basket.AllowDrop = !busy;
+            lstDest.AllowDrop = !busy;
         }
 
         void Log(string line)

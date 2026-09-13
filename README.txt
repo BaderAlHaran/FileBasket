@@ -9,8 +9,11 @@ HOW TO USE
  1. Add files/folders (buttons, or drag them from Explorer into the list).
  2. Optional filters: file name patterns (*.docx;*.pdf), excluded folders,
     size range, modified date range.
- 3. Pick a destination, Copy or Move, and what to do if a file already exists
+ 3. Add one or more destination folders - every file is copied into each one.
+    Choose Copy or Move, and what to do if a file already exists
     (skip / replace / replace if newer / keep both).
+    Move with several destinations deletes the original only after it was
+    copied to every destination.
  4. Click Preview to see exactly what will happen, then Start.
  Save job... stores your settings in a .fbjob text file to reuse later.
 
